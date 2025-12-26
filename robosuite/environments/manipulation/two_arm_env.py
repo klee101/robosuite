@@ -1,6 +1,7 @@
 import numpy as np
 
-from robosuite.environments.manipulation.manipulation_env import ManipulationEnv
+# NOTE: Here use the changed Env base
+from robosuite.environments.manipulation.manipulation_env_mjb import ManipulationEnv
 from robosuite.utils.robot_utils import check_bimanual
 from robosuite.utils.transform_utils import mat2quat
 

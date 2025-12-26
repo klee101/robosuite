@@ -173,6 +173,9 @@ class TwoArmLift(TwoArmEnv):
         renderer="mjviewer",
         renderer_config=None,
         seed=None,
+        shared_memory_name=None,
+        env_index=0,
+        max_geoms=1000
     ):
         # settings for table top
         self.table_full_size = table_full_size
@@ -216,6 +219,9 @@ class TwoArmLift(TwoArmEnv):
             renderer=renderer,
             renderer_config=renderer_config,
             seed=seed,
+            shared_memory_name=shared_memory_name,
+            env_index=env_index,
+            max_geoms=max_geoms
         )
 
     def reward(self, action=None):
