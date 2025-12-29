@@ -113,6 +113,7 @@ MUJOCO_LOG.TXT
 .mujocomanip_temp_model.xml
 
 *.jpg
+*.png
 .idea
 
 .pytest_cache/
@@ -126,3 +127,5 @@ MUJOCO_LOG.TXT
 
 # private demonstration files
 robosuite/models/assets/demonstrations_private
+
+*.nsys-rep

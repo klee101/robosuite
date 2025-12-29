@@ -30,13 +30,13 @@ import robosuite
 from robosuite.utils.binding_utils_mjb import get_render_packet_dtype
 
 # --- Configuration ---
-NUM_ENVS = 16
+NUM_ENVS = 8
 MAX_GEOMS = 1000
 MAX_LIGHTS = 10
 SHM_NAME = "robosuite_batch_render_buffer"
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
-PROFILING_STEPS = 10
+PROFILING_STEPS = 1000
 
 def get_mujoco_address(model_obj):
     if hasattr(model_obj, "get_model"):

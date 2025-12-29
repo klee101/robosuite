@@ -24,7 +24,7 @@ import robosuite
 from robosuite.utils.binding_utils_mjb import get_render_packet_dtype
 
 # --- Configuration ---
-NUM_ENVS = 4
+NUM_ENVS = 8
 MAX_GEOMS = 1000  
 MAX_LIGHTS = 10   
 FPS = 60
