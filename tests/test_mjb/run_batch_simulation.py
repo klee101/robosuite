@@ -24,13 +24,13 @@ import robosuite
 from robosuite.utils.binding_utils_mjb import get_render_packet_dtype
 
 # --- Configuration ---
-NUM_ENVS = 8
+NUM_ENVS = 4
 MAX_GEOMS = 1000  
 MAX_LIGHTS = 10   
 FPS = 60
 SHM_NAME = "robosuite_batch_render_buffer"
-FRAME_WIDTH = 640
-FRAME_HEIGHT = 480
+FRAME_WIDTH = 1024
+FRAME_HEIGHT = 1024
 OUTPUT_DIR = "render_output"
 
 if not os.path.exists(OUTPUT_DIR):

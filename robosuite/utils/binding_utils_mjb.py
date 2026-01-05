@@ -20,6 +20,7 @@ import ctypes.util
 import os
 import platform
 import subprocess
+from collections import defaultdict
 
 import robosuite.macros as macros
 
@@ -51,7 +52,56 @@ _MUJOCO_GL = os.environ.get("MUJOCO_GL", "").lower().strip()
 # BATCH RENDERING UTILS
 # =============================================================================
 
-def get_render_packet_dtype(max_geoms=1000):
+# =============================================================================
+# CONSTANTS & MAPPINGS
+# =============================================================================
+
+# --- 1. GEOMETRY TYPES (mjtGeom) ---
+GEOM_TYPE_NAMES = {
+    0: "PLANE", 1: "HFIELD", 2: "SPHERE", 3: "CAPSULE", 4: "ELLIPSOID", 
+    5: "CYLINDER", 6: "BOX", 7: "MESH", 8: "SDF",
+    100: "ARROW", 101: "ARROW1", 102: "ARROW2", 103: "LINE", 
+    104: "LINEBOX", 105: "FLEX", 106: "SKIN", 107: "LABEL", 108: "TRIANGLE",
+    1001: "NONE"
+}
+
+ALLOWED_GEOM_TYPES = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8  # Solid renderables only
+}
+
+# --- 2. OBJECT TYPES (mjtObj) ---
+# We usually want to render physical GEOMs/BODIES, but hide SITES (sensors) and DECOR.
+OBJ_TYPE_NAMES = {
+    0: "UNKNOWN", 1: "BODY", 2: "XBODY", 3: "JOINT", 4: "DOF", 5: "GEOM", 
+    6: "SITE", 7: "CAMERA", 8: "LIGHT", 9: "FLEX", 10: "MESH", 11: "SKIN", 
+    12: "HFIELD", 13: "TEXTURE", 14: "MATERIAL", 15: "PAIR", 16: "EXCLUDE", 
+    17: "EQUALITY", 18: "TENDON", 19: "ACTUATOR", 20: "SENSOR", 21: "NUMERIC", 
+    22: "TEXT", 23: "TUPLE", 24: "KEY", 25: "PLUGIN"
+}
+
+# STRICT FILTER: Only allow actual physical geometry sources
+ALLOWED_OBJ_TYPES = {
+    0,  # UNKNOWN (Often procedural decor, keep safe for now, or remove to hide extra decor)
+    1,  # BODY
+    5,  # GEOM (The most important one)
+    10, # MESH
+    11, # SKIN
+    12  # HFIELD
+}
+# Explicitly excluded for realism: SITE (6), JOINT (3), TENDON (18)
+
+# --- 3. CATEGORIES (mjtCatBit) ---
+CAT_NAMES = {
+    1: "STATIC", 
+    2: "DYNAMIC", 
+    4: "DECOR"
+}
+
+# Bitmask allowed. 7 = 1|2|4 (All). 
+# If you want to hide decor, use 3 (STATIC|DYNAMIC).
+ALLOWED_CATEGORY_MASK = 7
+
+def get_render_packet_dtype(max_geoms=1000, max_lights=10):
     """
     Defines the numpy structured dtype for a single environment's render slot.
     """
@@ -60,6 +110,20 @@ def get_render_packet_dtype(max_geoms=1000):
         ('view', np.float32, (4, 4)),
         ('proj', np.float32, (4, 4)),
         ('pos',  np.float32, 3)
+    ]
+
+    # Light structure (matches MuJoCo mjvLight mostly)
+    light_dtype = [
+        ('type', np.int32),  # Light type
+        ('pos', np.float32, 3),
+        ('dir', np.float32, 3),
+        ('attenuation', np.float32, 3),
+        ('cutoff', np.float32),
+        ('exponent', np.float32),
+        ('ambient', np.float32, 3),
+        ('diffuse', np.float32, 3),
+        ('specular', np.float32, 3),
+        ('castshadow', np.int32)
     ]
 
     # Geometry structure
@@ -90,6 +154,8 @@ def get_render_packet_dtype(max_geoms=1000):
     # Main Slot Structure
     return np.dtype([
         ('cameras', cam_dtype, 3),      # Fixed 3 cameras per env
+        ('num_lights', np.int32),       # Actual number of lights
+        ('lights', light_dtype, max_lights),
         ('num_geoms', np.int32),        # Actual number of geoms used
         ('geoms', geom_dtype, max_geoms)
     ])
@@ -99,7 +165,7 @@ class SharedMemoryRenderInterface:
     A Headless Interface that mimics MjRenderContext but writes scene data 
     to a shared memory buffer instead of rendering pixels.
     """
-    def __init__(self, sim, shm_name, env_index, max_geoms=1000, camera_names=None):
+    def __init__(self, sim, shm_name, env_index, max_geoms=1000, max_lights=10, camera_names=None):
         self.sim = sim
         self.model = sim.model
         self.data = sim.data
@@ -108,7 +174,11 @@ class SharedMemoryRenderInterface:
         self.shm_name = shm_name
         self.env_index = env_index
         self.max_geoms = max_geoms
+        self.max_lights = max_lights
         self.camera_names = camera_names if camera_names else ["frontview", "birdview", "agentview"]
+
+        # Debug flags
+        self._print_stats = True  # Set to True to print stats on the first frame
         
         # Validate camera count
         if len(self.camera_names) > 3:
@@ -122,7 +192,7 @@ class SharedMemoryRenderInterface:
             raise RuntimeError(f"Could not attach to Shared Memory block: {self.shm_name}")
 
         # Create Numpy View
-        packet_dtype = get_render_packet_dtype(max_geoms)
+        packet_dtype = get_render_packet_dtype(max_geoms, max_lights)
         # We map the entire buffer as an array of slots
         self.buffer_view = np.ndarray(
             shape=(self.shm.size // packet_dtype.itemsize,), 
@@ -161,38 +231,98 @@ class SharedMemoryRenderInterface:
             self.scn
         )
 
-        # 2. Serialize Geometries
-        num_geoms = min(self.scn.ngeom, self.max_geoms)
-        self.my_slot['num_geoms'] = num_geoms
+        # 2. Serialize Lights [NEW]
+        num_lights = min(self.scn.nlight, self.max_lights)
+        self.my_slot['num_lights'] = num_lights
+        
+        if num_lights > 0:
+            for i in range(num_lights):
+                li = self.scn.lights[i]
+                target = self.my_slot['lights'][i]
+                
+                target['type'] = li.type
+                target['pos'] = li.pos
+                target['dir'] = li.dir
+                target['attenuation'] = li.attenuation
+                target['cutoff'] = li.cutoff
+                target['exponent'] = li.exponent
+                target['ambient'] = li.ambient
+                target['diffuse'] = li.diffuse
+                target['specular'] = li.specular
+                target['castshadow'] = int(li.castshadow)
 
-        if num_geoms > 0:
-            # Flattened assignment loop
-            for i in range(num_geoms):
-                g = self.scn.geoms[i]
-                target = self.my_slot['geoms'][i]
-                # --- Integers ---
-                target['type'] = g.type
-                target['dataid'] = g.dataid
-                target['objtype'] = g.objtype
-                target['objid'] = g.objid
-                target['category'] = g.category
-                target['matid'] = g.matid
-                target['texcoord'] = g.texcoord
-                target['segid'] = g.segid
+        # 3. Serialize Geometries (With Enhanced Filtering)
+        total_geoms = self.scn.ngeom
+        valid_count = 0
+        
+        # Stats
+        kept_stats = defaultdict(int)
+        skipped_stats = defaultdict(lambda: defaultdict(int)) # Type -> Reason -> Count
 
-                # --- Spatial ---
-                target['pos'] = g.pos
-                target['mat'] = g.mat.flatten() # Flatten 3x3 to 9
-                target['size'] = g.size
+        for i in range(total_geoms):
+            if valid_count >= self.max_geoms: break
 
-                # --- Material Props ---
-                target['rgba'] = g.rgba
-                target['emission'] = g.emission
-                target['specular'] = g.specular
-                target['shininess'] = g.shininess
-                target['reflectance'] = g.reflectance
+            g = self.scn.geoms[i]
+            
+            # --- FILTER 1: Geometry Shape (Lines, Arrows, etc.) ---
+            if g.type not in ALLOWED_GEOM_TYPES:
+                skipped_stats['BadGeomType'][GEOM_TYPE_NAMES.get(g.type, "UNK")] += 1
+                continue
 
-        # 3. Serialize Camera Matrices (Using scn.camera data)
+            # --- FILTER 2: Object Source (Sites, Tendons, etc.) ---
+            if g.objtype not in ALLOWED_OBJ_TYPES:
+                skipped_stats['BadObjType'][OBJ_TYPE_NAMES.get(g.objtype, "UNK")] += 1
+                continue
+
+            # --- FILTER 3: Category (Decor, Static, etc.) ---
+            # Bitmask check: if (category & MASK) == 0, skip it
+            if (g.category & ALLOWED_CATEGORY_MASK) == 0:
+                cat_name = "DECOR" if g.category == 4 else "STATIC" if g.category == 1 else "DYNAMIC"
+                skipped_stats['BadCategory'][cat_name] += 1
+                continue
+
+            # --- PASSED ---
+            kept_stats[GEOM_TYPE_NAMES.get(g.type, "UNK")] += 1
+            
+            target = self.my_slot['geoms'][valid_count]
+            target['type'] = g.type
+            target['dataid'] = g.dataid
+            target['objtype'] = g.objtype
+            target['objid'] = g.objid
+            target['category'] = g.category
+            target['matid'] = g.matid
+            target['texcoord'] = g.texcoord
+            target['segid'] = g.segid
+            target['pos'] = g.pos
+            target['mat'] = g.mat.flatten()
+            target['size'] = g.size
+            target['rgba'] = g.rgba
+            target['emission'] = g.emission
+            target['specular'] = g.specular
+            target['shininess'] = g.shininess
+            target['reflectance'] = g.reflectance
+            
+            valid_count += 1
+
+        self.my_slot['num_geoms'] = valid_count
+
+        # Print Stats
+        if self._print_stats:
+            print(f"\n{'='*20} Scene Stats (Env {self.env_index}) {'='*20}")
+            print(f"Total: {total_geoms} | Kept: {valid_count} | Skipped: {total_geoms - valid_count}")
+            print("-" * 20)
+            print(">>> KEPT:")
+            for k, v in kept_stats.items(): print(f"  {k:<10}: {v}")
+            
+            if skipped_stats:
+                print("\n>>> SKIPPED:")
+                for reason, details in skipped_stats.items():
+                    print(f"  [{reason}]")
+                    for k, v in details.items(): print(f"    - {k:<10}: {v}")
+            print(f"{'='*60}\n")
+            self._print_stats = False
+
+        # 4. Serialize Camera Matrices (Using scn.camera data)
         for i, cam_name in enumerate(self.camera_names):
             if i >= 3: break
             
@@ -202,8 +332,6 @@ class SharedMemoryRenderInterface:
             self.cam.fixedcamid = cam_id
             
             # B. Run the MuJoCo Update Logic
-            # This populates self.scn.camera[0] (and [1] if stereo) with 
-            # the exact Pos, Forward, Up, and Frustum bounds used by internal engine.
             mujoco.mjv_updateCamera(
                 self.model._model, 
                 self.data._data, 
