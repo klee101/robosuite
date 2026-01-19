@@ -30,7 +30,7 @@ import robosuite
 from robosuite.utils.binding_utils_mjb import get_render_packet_dtype
 
 # --- Configuration ---
-NUM_ENVS = 2
+NUM_ENVS = 4
 MAX_GEOMS = 1000
 MAX_LIGHTS = 10
 SHM_NAME = "robosuite_batch_render_buffer"
@@ -95,7 +95,9 @@ def main():
         env_dummy = robosuite.make(
             env_name='TwoArmLift',
             robots=['UR5e', 'UR5e'],
-            has_renderer=False
+            has_renderer=False,
+            has_offscreen_renderer=False,
+            use_camera_obs=False,
         )
         models_for_cpp.append(get_mujoco_address(env_dummy.sim.model))
         temp_envs.append(env_dummy)

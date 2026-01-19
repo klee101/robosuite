@@ -24,7 +24,7 @@ import robosuite
 from robosuite.utils.binding_utils_mjb import get_render_packet_dtype
 
 # --- Configuration ---
-NUM_ENVS = 4
+NUM_ENVS = 2
 MAX_GEOMS = 1000  
 MAX_LIGHTS = 10   
 FPS = 60
@@ -99,6 +99,9 @@ def main():
     # 1. LOAD MODELS
     # ---------------------------------------------------------
     print("[Main] Loading models...")
+    # 在 main() 函数的最开始
+    if not os.path.exists("captures"):
+        os.makedirs("captures")
     models_for_cpp = []
     temp_envs = [] 
 
@@ -163,15 +166,24 @@ def main():
     # ---------------------------------------------------------
     print(f"[Main] Starting Loop. Check '{OUTPUT_DIR}' folder.")
     time.sleep(2.0)
+
+    frame_to_debug = 30
     
     try:
         frame_count = 0
         while True:
             loop_start = time.time()
             
+            if frame_count == frame_to_debug:
+                print("Capturing frame 100...")
+                renderer.start_capture()
             # A. Render
             success = renderer.render_from_shm(shm_address, 0, MAX_GEOMS, MAX_LIGHTS)
             if not success: print("Render Error!")
+
+            if frame_count == frame_to_debug:
+                renderer.end_capture()
+                print("Capture saved to ./captures/mjb_frame_XXXX.rdc")
             
             # B. Save Images from Env 0 (Every 10 frames)
             if frame_count % 10 == 0:
