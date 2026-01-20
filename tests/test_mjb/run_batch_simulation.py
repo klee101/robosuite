@@ -8,7 +8,7 @@ import ctypes
 from PIL import Image  # pip install pillow
 
 # --- 1. SETUP LIBRARY PATH ---
-BUILD_LIB_PATH = "/home/hpf/project/vulkan/mujoco/mujoco/build/lib"
+BUILD_LIB_PATH = "/home/hpf/projects/mujoco/mujoco/build/lib"
 
 if os.path.exists(BUILD_LIB_PATH):
     sys.path.append(BUILD_LIB_PATH)

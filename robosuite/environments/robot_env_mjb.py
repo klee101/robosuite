@@ -150,7 +150,9 @@ class RobotEnv(MujocoEnv):
         seed=None,
         shared_memory_name=None,
         env_index=0,
-        max_geoms=1000
+        max_geoms=1000,
+        num_buffers=3,
+        total_envs=8
     ):
         # First, verify that correct number of robots are being inputted
         self.env_configuration = env_configuration
@@ -239,7 +241,9 @@ class RobotEnv(MujocoEnv):
             shared_memory_name=shared_memory_name,
             env_index=env_index,
             max_geoms=max_geoms,
-            camera_names=camera_names
+            camera_names=camera_names,
+            num_buffers=num_buffers,
+            total_envs=total_envs
         )
 
     def visualize(self, vis_settings):

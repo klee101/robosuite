@@ -154,7 +154,9 @@ class ManipulationEnv(RobotEnv):
         seed=None,
         shared_memory_name=None,
         env_index=0,
-        max_geoms=1000
+        max_geoms=1000,
+        num_buffers=3,
+        total_envs=8
     ):
         # Robot info
         robots = list(robots) if type(robots) is list or type(robots) is tuple else [robots]
@@ -201,7 +203,9 @@ class ManipulationEnv(RobotEnv):
             seed=seed,
             shared_memory_name=shared_memory_name,
             env_index=env_index,
-            max_geoms=max_geoms
+            max_geoms=max_geoms,
+            num_buffers=num_buffers,
+            total_envs=total_envs
         )
 
     @property

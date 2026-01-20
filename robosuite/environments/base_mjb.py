@@ -115,7 +115,9 @@ class MujocoEnv(metaclass=EnvMeta):
             shared_memory_name=None,
             env_index=0,
             max_geoms=1000,
-            camera_names="agentview"
+            camera_names="agentview",
+            num_buffers=3,
+            total_envs=8
         ):
         # Rendering-specific attributes
         self.has_renderer = has_renderer
@@ -128,6 +130,8 @@ class MujocoEnv(metaclass=EnvMeta):
         self.max_geoms = max_geoms
         self.batch_mode = (self.shared_memory_name is not None)
         self.camera_names = camera_names
+        self.num_buffers = num_buffers
+        self.total_envs = total_envs
 
         if render_camera is not None and isinstance(render_camera, str):
             render_camera = [render_camera]
@@ -364,7 +368,9 @@ class MujocoEnv(metaclass=EnvMeta):
                         shm_name=self.shared_memory_name,
                         env_index=self.env_index,
                         max_geoms=self.max_geoms,
-                        camera_names=self.camera_names
+                        camera_names=self.camera_names,
+                        num_buffers=self.num_buffers,
+                        total_envs=self.total_envs,
                     )
             
             # Logic for Standard Rendering

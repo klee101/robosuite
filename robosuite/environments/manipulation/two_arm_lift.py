@@ -175,7 +175,9 @@ class TwoArmLift(TwoArmEnv):
         seed=None,
         shared_memory_name=None,
         env_index=0,
-        max_geoms=1000
+        max_geoms=1000,
+        num_buffers=3,
+        total_envs=8
     ):
         # settings for table top
         self.table_full_size = table_full_size
@@ -221,7 +223,9 @@ class TwoArmLift(TwoArmEnv):
             seed=seed,
             shared_memory_name=shared_memory_name,
             env_index=env_index,
-            max_geoms=max_geoms
+            max_geoms=max_geoms,
+            num_buffers=num_buffers,
+            total_envs=total_envs
         )
 
     def reward(self, action=None):

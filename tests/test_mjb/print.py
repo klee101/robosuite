@@ -2,10 +2,10 @@ import time
 import multiprocessing
 from multiprocessing import shared_memory, Barrier, Lock
 import threading
-import numpy as np
 import os
 import sys
 import ctypes
+import numpy as np 
 import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
@@ -30,8 +30,7 @@ class NvtxAnnotate:
             nvtx.end_range(self.range)
 
 # --- LIBRARY SETUP ---
-# Adjust this path to your actual build location
-BUILD_LIB_PATH = "/home/hpf/project/vulkan/mujoco/mujoco/build/lib"
+BUILD_LIB_PATH = "/home/hpf/projects/mujoco/mujoco/build/lib"
 if os.path.exists(BUILD_LIB_PATH):
     sys.path.append(BUILD_LIB_PATH)
 
@@ -53,24 +52,25 @@ import robosuite
 from robosuite.utils.binding_utils_mjb import get_render_packet_dtype
 
 # --- CONFIGURATION ---
-TOTAL_ENVS = 8  
+TOTAL_ENVS = 32 
 GROUP_SIZE = TOTAL_ENVS // 2
 MAX_GEOMS = 1000
 MAX_LIGHTS = 10
-FRAME_WIDTH = 1024
-FRAME_HEIGHT = 1024
-PROFILING_STEPS = 10
-LOG_FILE = "benchmark_pipelined_affinity.csv"
+FRAME_WIDTH = 640
+FRAME_HEIGHT = 480
+PROFILING_STEPS = 20
+COLD_START_STEPS = 10
+LOG_FILE = "benchmark_pipelined_affinity_optimized.csv"
 
 # Shared Memory Names
 SHM_NAME_A = "robosuite_buffer_group_A"
 SHM_NAME_B = "robosuite_buffer_group_B"
 
-# --- CPU AFFINITY CONFIG ---
-# Main process gets first 8 cores (0-7)
-MAIN_CPU_AFFINITY = {0, 1, 2, 3, 4, 5, 6, 7}
-# Workers start from core 8
-WORKER_CPU_START_OFFSET = 8
+# --- CPU AFFINITY STRATEGY ---
+# 系统总核心数
+TOTAL_CPU_CORES = 128 
+# Main 进程预留核心 (放在最后，减少对低号物理核的干扰)
+MAIN_CPU_AFFINITY = {124, 125, 126, 127}
 
 # --- CUSTOM LOGGER ---
 class EventLogger:
@@ -100,26 +100,50 @@ def get_mujoco_address(model_obj):
         return int(ptr) if isinstance(ptr, int) else ctypes.cast(ptr, ctypes.c_void_p).value
     raise ValueError("Could not extract address")
 
-# --- WORKER FUNCTION ---
+# --- WORKER FUNCTION (Complete Rewrite) ---
 def worker_fn(env_global_idx, group_local_idx, group_name, shm_name, 
               barrier_phys, barrier_rend, log_lock, step_counter):
     
-    # [1] SET WORKER CPU AFFINITY
-    # Assign a specific, unique core to this worker
-    # Worker 0 -> Core 8, Worker 1 -> Core 9, etc.
-    target_core = WORKER_CPU_START_OFFSET + env_global_idx
+    # [关键优化 1] 禁止隐式多线程
+    # 必须在导入任何数学库之前设置，防止 OpenBLAS/MKL 启动线程池
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    
+    # [关键优化 2] 独立的 CPU 亲和性设置
+    # 策略：每个 Env 分配 2 个核心 (i*2, i*2+1)
+    # 这样通常能覆盖一个物理核及其超线程 (取决于 BIOS 设置，但通常相邻 ID 是相关的)
+    # 即使 Main 占用了 124-127，Worker 62, 63 与其重叠也是可接受的，
+    # 因为 Main 大部分时间在等待 Barrier。
+    base_core = env_global_idx * 2
+    # 防止溢出系统最大核心数
+    core_1 = base_core % TOTAL_CPU_CORES
+    core_2 = (base_core + 1) % TOTAL_CPU_CORES
+    worker_cores = {core_1, core_2}
+    
     try:
-        os.sched_setaffinity(0, {target_core})
+        os.sched_setaffinity(0, worker_cores)
+        if env_global_idx == 0:
+            print(f"[Worker {env_global_idx}] Optimized Affinity: {worker_cores} (Single-Threaded Mode)")
     except Exception as e:
         print(f"[Worker {env_global_idx}] Failed to set affinity: {e}")
 
+    # 现在安全导入 numpy
+    import numpy as np
+    import gc
+    
+    # [关键优化 3] 禁用 GC，防止物理步进中的随机延迟
+    gc.disable()
+
     logger = EventLogger(LOG_FILE, log_lock)
     
-    # Calculate offset within the group's shared memory
     packet_dtype = get_render_packet_dtype(MAX_GEOMS)
     packet_size = packet_dtype.itemsize
     shm_offset = group_local_idx * packet_size
 
+    # 创建环境
     env = robosuite.make(
         env_name='TwoArmLift',
         robots=['UR5e', 'UR5e'],
@@ -138,7 +162,7 @@ def worker_fn(env_global_idx, group_local_idx, group_name, shm_name,
 
     try:
         while True:
-            # A. WAIT FOR PERMISSION (Previous Render Finished)
+            # A. WAIT FOR PERMISSION (Rendering is happening elsewhere)
             t_wait_start = time.perf_counter()
             try:
                 barrier_rend.wait()
@@ -149,7 +173,7 @@ def worker_fn(env_global_idx, group_local_idx, group_name, shm_name,
             step = step_counter.value
             logger.log(f"Worker_{env_global_idx}", f"Wait_Render_{group_name}", t_wait_start, t_wait_end, step)
 
-            # B. PHYSICS COMPUTATION (CPU)
+            # B. PHYSICS COMPUTATION
             t_phys_start = time.perf_counter()
             with NvtxAnnotate(f"[{group_name} W{env_global_idx}] Physics", color="green"):
                 action = np.random.uniform(low, high)
@@ -157,7 +181,7 @@ def worker_fn(env_global_idx, group_local_idx, group_name, shm_name,
             t_phys_end = time.perf_counter()
             logger.log(f"Worker_{env_global_idx}", f"Physics_{group_name}", t_phys_start, t_phys_end, step)
 
-            # C. SYNC COMPLETION (Data Ready for Render)
+            # C. SYNC COMPLETION
             t_sync_start = time.perf_counter()
             try:
                 barrier_phys.wait()
@@ -165,6 +189,9 @@ def worker_fn(env_global_idx, group_local_idx, group_name, shm_name,
                 break
             t_sync_end = time.perf_counter()
             logger.log(f"Worker_{env_global_idx}", f"Wait_Barrier_{group_name}", t_sync_start, t_sync_end, step)
+            
+            if step % 100 == 0:
+                gc.collect()
 
     except KeyboardInterrupt:
         pass
@@ -172,7 +199,7 @@ def worker_fn(env_global_idx, group_local_idx, group_name, shm_name,
         env.close()
 
 # --- PLOTTING FUNCTION ---
-def plot_pipelined_timeline(csv_file, output_image="timeline_pipelined_fix.png"):
+def plot_pipelined_timeline(csv_file, output_image="timeline_pipelined_optimized.png"):
     print(f"[Analysis] Generating timeline from {csv_file}...")
     try:
         df = pd.read_csv(csv_file)
@@ -182,35 +209,30 @@ def plot_pipelined_timeline(csv_file, output_image="timeline_pipelined_fix.png")
 
     if df.empty: return
 
-    # [FIX] 取步骤2-9（跳过warmup step 1 和最后的 step 10），共8个完整步骤
-    df = df[df['step'].between(2, 9)].copy()
-
+    df = df[df['step'].between(11, 18)].copy()
     df = df[~df['event'].str.contains('Wait_Render', na=False)].copy()
-
     if df.empty: return
     
     start_offset = df['start_time'].min()
     df['start_time'] -= start_offset
     df['end_time'] -= start_offset
 
-
     colors = {
         'Physics_A': '#2ecc71',      # Green
-        'Wait_Barrier_A': '#27ae60',
+        'Wait_Barrier_A': '#27ae60', # Dark Green
         'Physics_B': '#e67e22',      # Orange
-        'Wait_Barrier_B': '#d35400',
+        'Wait_Barrier_B': '#d35400', # Dark Orange
         'Render_A': '#3498db',       # Blue
         'Render_B': '#9b59b6',       # Purple
-        'GPU_Sync': '#f1c40f',       # Yellow
     }
 
     plt.style.use('seaborn-v0_8-whitegrid')
-    fig, ax = plt.subplots(figsize=(20, 10))
+    fig, ax = plt.subplots(figsize=(20, 12))
 
     def get_sort_order(proc_name):
-        if proc_name == "Main": return 0
+        if proc_name == "Main": return -1
         idx = int(proc_name.split('_')[1])
-        return idx + 1
+        return idx
     
     processes = sorted(df['process'].unique(), key=get_sort_order, reverse=True)
 
@@ -218,27 +240,29 @@ def plot_pipelined_timeline(csv_file, output_image="timeline_pipelined_fix.png")
         proc_data = df[df['process'] == proc]
         for idx, row in proc_data.iterrows():
             evt = row['event']
-            color_key = '#95a5a6' 
-            if evt == "Render_A": color_key = "Render_A"
-            elif evt == "Render_B": color_key = "Render_B"
-            elif evt == "GPU_Sync": color_key = "GPU_Sync"
-            elif "Physics_A" in evt: color_key = "Physics_A"
-            elif "Physics_B" in evt: color_key = "Physics_B"
-            elif "Wait_Barrier_A" in evt: color_key = "Wait_Barrier_A"
-            elif "Wait_Barrier_B" in evt: color_key = "Wait_Barrier_B"
             
-            c = colors.get(color_key, '#95a5a6')
+            # 颜色匹配逻辑
+            c = '#95a5a6' # Default gray
+            for key, val in colors.items():
+                if key == evt: # 精确匹配 (Main events)
+                    c = val
+                    break
+                if key in evt and "Worker" in proc: # 模糊匹配 (Worker events)
+                    c = val
+                    break
+            
             ax.broken_barh([(row['start_time'], row['end_time'] - row['start_time'])],
                            (i - 0.4, 0.8), facecolors=c, edgecolor='white', linewidth=0.5)
 
     ax.set_yticks(range(len(processes)))
-    ax.set_yticklabels(processes)
+    ax.set_yticklabels(processes, fontsize=8)
     ax.set_xlabel("Time (seconds)")
-    ax.set_title(f"Pipelined Batch Rendering (Affinity: Main=0-7, Workers={WORKER_CPU_START_OFFSET}-{WORKER_CPU_START_OFFSET+15})", 
-                 fontsize=14, fontweight='bold')
+    
+    title_text = f"Optimized 128-Core Pipeline\n(Main: Cores {list(MAIN_CPU_AFFINITY)}, Workers: Strided Pairs, OMP_NUM_THREADS=1)"
+    ax.set_title(title_text, fontsize=14, fontweight='bold')
     
     patches = [mpatches.Patch(color=c, label=k) for k, c in colors.items()]
-    ax.legend(handles=patches, loc='upper right', bbox_to_anchor=(1, 1))
+    ax.legend(handles=patches, loc='upper right')
 
     plt.tight_layout()
     plt.savefig(output_image, dpi=150)
@@ -248,13 +272,10 @@ def plot_pipelined_timeline(csv_file, output_image="timeline_pipelined_fix.png")
 def main():
     multiprocessing.set_start_method("spawn")
 
-    # [1] SET MAIN PROCESS AFFINITY
-    # Isolate Main process to first 8 cores. 
-    # This prevents Main from jumping onto Worker cores and vice versa.
+    # [优化4] Main 进程亲和性设置
     print(f"[Main] Setting Main Process Affinity to Cores {MAIN_CPU_AFFINITY}")
     os.sched_setaffinity(0, MAIN_CPU_AFFINITY)
     
-    # 2. SETUP
     log_lock = multiprocessing.Lock()
     step_counter = multiprocessing.Value('i', 0)
     EventLogger(LOG_FILE, log_lock) 
@@ -262,35 +283,44 @@ def main():
     packet_dtype = get_render_packet_dtype(MAX_GEOMS)
     shm_size = packet_dtype.itemsize * GROUP_SIZE
 
-    # 3. CREATE SHARED MEMORY
-    shm_a = shared_memory.SharedMemory(create=True, size=shm_size, name=SHM_NAME_A)
-    shm_b = shared_memory.SharedMemory(create=True, size=shm_size, name=SHM_NAME_B)
-    
+    # 创建共享内存
+    try:
+        shm_a = shared_memory.SharedMemory(create=True, size=shm_size, name=SHM_NAME_A)
+        shm_b = shared_memory.SharedMemory(create=True, size=shm_size, name=SHM_NAME_B)
+    except FileExistsError:
+        print("[System] Shared memory already exists. Cleaning up first...")
+        try:
+            temp = shared_memory.SharedMemory(name=SHM_NAME_A); temp.unlink()
+            temp = shared_memory.SharedMemory(name=SHM_NAME_B); temp.unlink()
+        except: pass
+        shm_a = shared_memory.SharedMemory(create=True, size=shm_size, name=SHM_NAME_A)
+        shm_b = shared_memory.SharedMemory(create=True, size=shm_size, name=SHM_NAME_B)
+
     addr_a = np.frombuffer(shm_a.buf, dtype=np.uint8).ctypes.data
     addr_b = np.frombuffer(shm_b.buf, dtype=np.uint8).ctypes.data
 
-    # 4. INITIALIZE ENVIRONMENTS & RENDERERS
     print(f"[Main] Initializing 2 Renderers and {TOTAL_ENVS} Environments...")
     
     models_a = []
     models_b = []
-    kept_envs = []  # [FIX] Keep references to prevent GC/Segfault
+    
+    # [修复] 必须保持这些环境对象的引用，防止 C++ 内存被 Python GC 回收
+    kept_envs = [] 
     
     for i in range(TOTAL_ENVS):
-        dummy = robosuite.make(env_name='TwoArmLift',
-            robots=['UR5e', 'UR5e'],
-            has_renderer=False,
-            has_offscreen_renderer=False,
-            use_camera_obs=False,)
+        dummy = robosuite.make(env_name='TwoArmLift', robots=['UR5e', 'UR5e'],
+            has_renderer=False, has_offscreen_renderer=False, use_camera_obs=False)
+        
+        # 将环境对象存入列表，"活着"直到程序结束
+        kept_envs.append(dummy)
+        
         ptr = get_mujoco_address(dummy.sim.model)
         if i < GROUP_SIZE:
             models_a.append(ptr)
         else:
             models_b.append(ptr)
-        
-        # [FIX] Store dummy envs to keep mjModel alive in C++ memory
-        kept_envs.append(dummy) 
 
+    # 此时 models_a 中的指针是有效的，因为 kept_envs 还在引用它们
     cfg_a = mjb.BatchRendererConfig()
     cfg_a.batch_size = GROUP_SIZE
     cfg_a.frame_width = FRAME_WIDTH
@@ -305,16 +335,15 @@ def main():
     cfg_b.gpu_id = 0
     renderer_b = mjb.BatchRenderer(models_b, cfg_b)
 
-    # 5. BARRIERS
+    # 同步屏障
     bar_phys_a = Barrier(GROUP_SIZE + 1)
     bar_rend_a = Barrier(GROUP_SIZE + 1)
-    
     bar_phys_b = Barrier(GROUP_SIZE + 1)
     bar_rend_b = Barrier(GROUP_SIZE + 1)
 
-    # 6. SPAWN WORKERS
     workers = []
     
+    print("[Main] Spawning Workers...")
     # Group A
     for i in range(GROUP_SIZE):
         p = multiprocessing.Process(
@@ -334,8 +363,8 @@ def main():
         p.start()
         workers.append(p)
 
-    # 7. WARMUP
-    print("[Main] Warming up buffers...")
+    print("[Main] Warming up buffers (waiting for workers)...")
+    # 必须按顺序等待，否则可能死锁
     bar_rend_a.wait(); bar_phys_a.wait()
     bar_rend_b.wait(); bar_phys_b.wait()
 
@@ -344,38 +373,52 @@ def main():
 
     try:
         for step in range(PROFILING_STEPS):
-            step_counter.value = step + 1 
-            
+            current_logical_step = step + 1
+            step_counter.value = current_logical_step
+            should_log = (current_logical_step > COLD_START_STEPS)
+
             with NvtxAnnotate(f"Loop_Step_{step}", color="white"):
                 
-                # --- PHASE 1: A computes Next, Main Renders B ---
-                bar_rend_a.wait() # Kick A
-
+                # --- Pipeline Stage 1 ---
+                # A 组: 渲染完成 -> 允许物理
+                # B 组: 正在物理 -> 等待渲染
+                bar_rend_a.wait() # 告诉 A 组 Workers: "渲染数据已取走，你们可以动了"
+                
+                # Main 此时渲染 B 组的数据 (B组 Workers 此时正在物理计算或已完成等待 barrier_phys)
+                # 注意：这里逻辑上我们先渲染B，意味着 B 组上一帧的数据已经准备好了
                 t_render_b_start = time.perf_counter()
                 with NvtxAnnotate("Render_B", color="purple"):
                     renderer_b.render_from_shm(addr_b, 0, MAX_GEOMS, MAX_LIGHTS)
-                    _ = renderer_b.get_image(0, 0)
+                    _ = renderer_b.get_image(0, 0) # 触发 GPU 同步
                 t_render_b_end = time.perf_counter()
+                if should_log:
+                    logger.log("Main", "Render_B", t_render_b_start, t_render_b_end, step + 1)
                 
-                logger.log("Main", "Render_B", t_render_b_start, t_render_b_end, step + 1)
-                bar_phys_a.wait() # Wait A
+                # 等待 A 组物理完成
+                bar_phys_a.wait() 
 
-                # --- PHASE 2: B computes Next, Main Renders A ---
-                bar_rend_b.wait() # Kick B
-
+                # --- Pipeline Stage 2 ---
+                # B 组: 渲染完成 -> 允许物理
+                bar_rend_b.wait()
+                
+                # Main 渲染 A 组数据
                 t_render_a_start = time.perf_counter()
                 with NvtxAnnotate("Render_A", color="blue"):
                     renderer_a.render_from_shm(addr_a, 0, MAX_GEOMS, MAX_LIGHTS)
                     _ = renderer_a.get_image(0, 0)
                 t_render_a_end = time.perf_counter()
+                if should_log:
+                    logger.log("Main", "Render_A", t_render_a_start, t_render_a_end, step + 1)
                 
-                logger.log("Main", "Render_A", t_render_a_start, t_render_a_end, step + 1)
-                bar_phys_b.wait() # Wait B
+                # 等待 B 组物理完成
+                bar_phys_b.wait()
 
             print(f"✓ Pipeline Step {step+1} completed.")
 
     except KeyboardInterrupt:
         print("[Main] Interrupted.")
+    except Exception as e:
+        print(f"[Main] Error: {e}")
     finally:
         print("[Main] Cleaning up...")
         for b in [bar_phys_a, bar_rend_a, bar_phys_b, bar_rend_b]:
@@ -389,7 +432,6 @@ def main():
         shm_a.close(); shm_a.unlink()
         shm_b.close(); shm_b.unlink()
         
-        # Plotting uses pandas, might take a second
         plot_pipelined_timeline(LOG_FILE)
 
 if __name__ == "__main__":

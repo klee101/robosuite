@@ -161,48 +161,51 @@ def get_render_packet_dtype(max_geoms=1000, max_lights=10):
     ])
 
 class SharedMemoryRenderInterface:
-    """
-    A Headless Interface that mimics MjRenderContext but writes scene data 
-    to a shared memory buffer instead of rendering pixels.
-    """
-    def __init__(self, sim, shm_name, env_index, max_geoms=1000, max_lights=10, camera_names=None):
+    def __init__(self, sim, shm_name, env_index,
+                 total_envs,
+                 num_buffers=3,
+                 max_geoms=1000,
+                 max_lights=10,
+                 camera_names=None):
+
         self.sim = sim
         self.model = sim.model
         self.data = sim.data
-        self.offscreen = True # Compatibility flag
+        self.offscreen = True
         
         self.shm_name = shm_name
         self.env_index = env_index
+        self.total_envs = total_envs
+        self.num_buffers = num_buffers
+        
         self.max_geoms = max_geoms
         self.max_lights = max_lights
         self.camera_names = camera_names if camera_names else ["frontview", "birdview", "agentview"]
 
-        # Debug flags
-        self._print_stats = True  # Set to True to print stats on the first frame
-        
-        # Validate camera count
-        if len(self.camera_names) > 3:
-            print(f"Warning: SharedMemoryRenderInterface supports 3 cameras, truncating {self.camera_names}")
-            self.camera_names = self.camera_names[:3]
+        # Attach once to ONE big shared memory
+        self.shm = shared_memory.SharedMemory(name=self.shm_name)
 
-        # Attach to Shared Memory
-        try:
-            self.shm = shared_memory.SharedMemory(name=self.shm_name)
-        except FileNotFoundError:
-            raise RuntimeError(f"Could not attach to Shared Memory block: {self.shm_name}")
+        # Packet layout
+        self.packet_dtype = get_render_packet_dtype(max_geoms, max_lights)
+        self.packet_size = self.packet_dtype.itemsize
 
-        # Create Numpy View
-        packet_dtype = get_render_packet_dtype(max_geoms, max_lights)
-        # We map the entire buffer as an array of slots
+        # Total slots = num_buffers * total_envs
+        self.total_slots = self.num_buffers * self.total_envs
+
+        # Full view over whole shm
         self.buffer_view = np.ndarray(
-            shape=(self.shm.size // packet_dtype.itemsize,), 
-            dtype=packet_dtype, 
+            shape=(self.total_slots,),
+            dtype=self.packet_dtype,
             buffer=self.shm.buf
         )
-        # Select our specific slot
-        self.my_slot = self.buffer_view[self.env_index]
 
-        # Initialize MuJoCo Abstract Scene
+        # Current buffer id (will be updated each step)
+        self.current_buffer_id = 0
+
+        # Initial slot
+        self._update_my_slot()
+
+        # MuJoCo scene objects（你原来的保持不变）
         self.scn = mujoco.MjvScene(sim.model._model, maxgeom=max_geoms)
         self.vopt = mujoco.MjvOption()
         self.pert = mujoco.MjvPerturb()
@@ -210,9 +213,18 @@ class SharedMemoryRenderInterface:
         self.pert.select = 0
         self.pert.skinselect = -1
         
-        # Reusable camera object for calculation
         self.cam = mujoco.MjvCamera()
         self.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
+
+    # 🔑 新增：切换写入 buffer
+    def set_buffer_id(self, buffer_id: int):
+        self.current_buffer_id = buffer_id
+        self._update_my_slot()
+
+    def _update_my_slot(self):
+        slot_index = self.current_buffer_id * self.total_envs + self.env_index
+        self.my_slot = self.buffer_view[slot_index]
+
 
     def update_scene_and_serialize(self):
         """
@@ -305,22 +317,6 @@ class SharedMemoryRenderInterface:
             valid_count += 1
 
         self.my_slot['num_geoms'] = valid_count
-
-        # Print Stats
-        if self._print_stats:
-            print(f"\n{'='*20} Scene Stats (Env {self.env_index}) {'='*20}")
-            print(f"Total: {total_geoms} | Kept: {valid_count} | Skipped: {total_geoms - valid_count}")
-            print("-" * 20)
-            print(">>> KEPT:")
-            for k, v in kept_stats.items(): print(f"  {k:<10}: {v}")
-            
-            if skipped_stats:
-                print("\n>>> SKIPPED:")
-                for reason, details in skipped_stats.items():
-                    print(f"  [{reason}]")
-                    for k, v in details.items(): print(f"    - {k:<10}: {v}")
-            print(f"{'='*60}\n")
-            self._print_stats = False
 
         # 4. Serialize Camera Matrices (Using scn.camera data)
         for i, cam_name in enumerate(self.camera_names):
