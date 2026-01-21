@@ -216,11 +216,12 @@ class SharedMemoryRenderInterface:
         self.cam = mujoco.MjvCamera()
         self.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
 
-    # 🔑 新增：切换写入 buffer
+    # NOTE: used to switch between multiple buffer 
     def set_buffer_id(self, buffer_id: int):
         self.current_buffer_id = buffer_id
         self._update_my_slot()
 
+    # NOTE: used to update the buffer that current on
     def _update_my_slot(self):
         slot_index = self.current_buffer_id * self.total_envs + self.env_index
         self.my_slot = self.buffer_view[slot_index]

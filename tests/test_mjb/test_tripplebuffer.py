@@ -52,8 +52,8 @@ from robosuite.utils.binding_utils_mjb import get_render_packet_dtype
 TOTAL_ENVS = 64
 MAX_GEOMS = 1000
 MAX_LIGHTS = 10
-FRAME_WIDTH = 1024
-FRAME_HEIGHT = 1024
+FRAME_WIDTH = 640
+FRAME_HEIGHT = 480
 PROFILING_STEPS = 100
 COLD_START_STEPS = 5
 LOG_FILE = "benchmark_triple_buffer_lockfree.csv"
@@ -197,7 +197,7 @@ def plot_triple_buffer_timeline_by_buffer(csv_file, output_image="timeline_tripl
         return
 
     # 可选：筛选 step 或去掉无意义事件
-    df = df[df['step'].between(0, df['step'].max())].copy()
+    df = df[df['step'].between(100, 150)].copy()
     df = df[~df['event'].str.contains('Wait_Render', na=False)].copy()
     if df.empty:
         print("[Analysis] No relevant events after filtering.")

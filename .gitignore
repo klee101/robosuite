@@ -129,3 +129,9 @@ MUJOCO_LOG.TXT
 robosuite/models/assets/demonstrations_private
 
 *.nsys-rep
+
+# 忽略 benchmark 数据记录 CSV 文件
+tests/test_mjb/*.csv
+
+# 忽略以 results_env 开头的测试结果文件夹
+tests/test_mjb/results_env*/
