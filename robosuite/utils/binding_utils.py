@@ -1068,9 +1068,14 @@ class MjSim:
         self._render_context_offscreen = None
 
     @classmethod
-    def from_xml_string(cls, xml):
-        model = mujoco.MjModel.from_xml_string(xml)
-        return cls(model)
+    def from_xml_string(cls, xml, *, cache_key=None, cache_provider=None):
+        from robosuite.utils.mjmodel_cache import get_default_mjmodel_cache_provider
+
+        provider = cache_provider or get_default_mjmodel_cache_provider()
+        decision = provider.get_model(xml=xml, cache_key=cache_key)
+        sim = cls(decision.model)
+        sim._rlinf_mjmodel_cache_decision = decision.to_dict()
+        return sim
 
     @classmethod
     def from_xml_file(cls, xml_file):

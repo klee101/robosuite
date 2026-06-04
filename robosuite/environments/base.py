@@ -227,7 +227,8 @@ class MujocoEnv(metaclass=EnvMeta):
             xml = self._xml_processor(xml)
 
         # Create the simulation instance
-        self.sim = MjSim.from_xml_string(xml)
+        cache_key = os.environ.get("ROBOSUITE_MJMODEL_CACHE_ACTIVE_KEY")
+        self.sim = MjSim.from_xml_string(xml, cache_key=cache_key)
 
         # run a single step to make sure changes have propagated through sim state
         self.sim.forward()
